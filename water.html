@@ -1,0 +1,270 @@
+<!doctype html>
+<!--
+  REALISTIC WATER for games (one file, no libraries)
+  1. The shader (first script) draws the ocean, sky, ripples.
+  2. The JavaScript (second script) handles ripples and touch.
+  In your game:  water.splash(x, z, 0.2)   makes ripples
+                 water.heightAt(x, z)      wave height, to float objects
+-->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Realistic water</title>
+<style>html,body{touch-action:none;margin:0;height:100%;overflow:hidden;background:#06181e}canvas{display:block;width:100%;height:100%}</style>
+</head><body>
+<canvas id="c"></canvas>
+<pre id="err" hidden style="position:fixed;inset:0;margin:0;padding:24px;overflow:auto;white-space:pre-wrap;background:#300;color:#fff;font:14px monospace"></pre>
+<script id="f" type="x-shader/x-fragment">
+// Realistic ocean fragment shader (GLSL ES / WebGL)
+// Draw it on a full-screen quad and set uTime (seconds) and uRes (pixels).
+precision highp float;
+uniform float uTime;
+uniform vec2 uRes;
+uniform vec2 uLook;   // yaw, pitch
+
+const float DEPTH = 1.1;                       // wave height
+const float CAM_HEIGHT = 1.6;
+const vec3 DEEP = vec3(0.004, 0.028, 0.045);   // water body color
+const vec3 SCATTER = vec3(0.02, 0.22, 0.20);   // light through crests
+
+// ---- random noise, used for clouds and foam ----
+float hash(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+               mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 3; i++) {
+        v += a * noise(p);
+        p = p * 2.03 + 7.1;
+        a *= 0.5;
+    }
+    return v;
+}
+
+// 0..1, sharp crests and wide troughs
+float waves(vec2 p, int count) {
+    float a = 1.0, f = 0.45, s = 1.1, sum = 0.0, total = 0.0;
+    for (int i = 0; i < 20; i++) {
+        if (i >= count) break;
+        float ang = 1.2 + sin(float(i) * 12.9) * 1.9;   // spread around a wind direction
+        vec2 d = vec2(cos(ang), sin(ang));
+        float x = dot(d, p) * f + uTime * s;
+        float w = exp(sin(x) - 1.0);
+        p -= d * w * cos(x) * a * 0.3;                  // drag makes waves choppy
+        sum += w * a;
+        total += a;
+        a *= 0.83;
+        f *= 1.18;
+        s *= 1.08;
+    }
+    return sum / total;
+}
+
+uniform sampler2D uSim;   // touch ripples, simulated in JavaScript below
+
+// Height of the touch ripples at world point p (a 16 x 16 area in front of the camera)
+float ripples(vec2 p) {
+    vec2 uv = (p - vec2(-8.0, -1.0)) / 16.0;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return 0.0;
+    return (texture2D(uSim, uv).r - 0.50196) * 0.8;
+}
+
+float height(vec2 p, int count) {
+    return (waves(p, count) - 1.0) * DEPTH + ripples(p);
+}
+
+// ---- sky, sun and clouds (also what the water reflects) ----
+vec3 sky(vec3 rd, vec3 sun) {
+    float y = max(rd.y, 0.0);
+    vec3 col = mix(vec3(0.62, 0.68, 0.74), vec3(0.08, 0.20, 0.43), pow(y, 0.45));
+    float k = max(dot(rd, sun), 0.0);
+    col += vec3(1.0, 0.55, 0.25) * pow(k, 8.0) * 0.35;
+    if (rd.y > 0.0) {
+        vec2 uv = rd.xz / (rd.y + 0.12) * 1.4 + uTime * 0.01;
+        float c = smoothstep(0.48, 0.85, fbm(uv));
+        col = mix(col, vec3(0.95, 0.86, 0.80), c * smoothstep(0.0, 0.15, rd.y) * 0.8);
+    }
+    return col + vec3(1.0, 0.75, 0.45) * pow(k, 900.0) * 12.0;
+}
+
+// ---- draws one pixel: find the water surface, then light it ----
+void main() {
+    vec2 uv = (2.0 * gl_FragCoord.xy - uRes) / uRes.y;
+    vec3 ro = vec3(0.0, CAM_HEIGHT, 0.0);
+    vec3 rd = normalize(vec3(uv, 1.7));
+    float cp = cos(uLook.y), sp = sin(uLook.y), cy = cos(uLook.x), sy = sin(uLook.x);
+    rd.yz = vec2(rd.y * cp + rd.z * sp, rd.z * cp - rd.y * sp);
+    rd.xz = vec2(rd.x * cy + rd.z * sy, rd.z * cy - rd.x * sy);
+    vec3 sun = normalize(vec3(-0.25, 0.22, 1.0));
+    vec3 col = sky(rd, sun);
+
+    float tw = 1e5;
+    if (rd.y < 0.0) {
+        float t = (ro.y - 0.4) / -rd.y;            // start at the highest possible wave
+        for (int i = 0; i < 32; i++) {
+            vec3 p = ro + rd * t;
+            float diff = p.y - height(p.xz, 8);
+            if (diff < 0.002 * t) break;
+            t += diff * 0.9;
+        }
+        vec3 p = ro + rd * t;
+        tw = t;
+
+        // fine detail up close, smoother far away to stop shimmering
+        float e = 0.002 + t * t * 0.0004 + t * 0.002;
+        // far away: drop the tiny waves that are smaller than a pixel
+        int detail = int(max(7.0, 20.0 - t * 0.4));
+        float h = height(p.xz, detail);
+        vec3 n = normalize(vec3(h - height(p.xz + vec2(e, 0), detail), e,
+                                h - height(p.xz + vec2(0, e), detail)));
+        n = normalize(mix(n, vec3(0, 1, 0), smoothstep(8.0, 90.0, t) * 0.85));
+
+        vec3 ref = reflect(rd, n);
+        ref.y = abs(ref.y);
+        float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, -rd), 0.0), 5.0);
+
+        float crest = clamp(1.0 + h / DEPTH, 0.0, 1.0);
+        float back = pow(max(dot(rd, sun), 0.0), 3.0);
+        vec3 body = DEEP + SCATTER * crest * crest * (0.25 + 1.2 * back);
+
+        vec3 sea = mix(body, sky(ref, sun), fres);
+
+        float foam = smoothstep(0.68, 0.92, crest) * smoothstep(0.45, 0.75, fbm(p.xz * 5.0)) * (1.0 - smoothstep(8.0, 30.0, t));
+        sea = mix(sea, vec3(0.75, 0.80, 0.82), foam * 0.7);
+
+        vec3 haze = sky(normalize(vec3(rd.x, 0.01, rd.z)), sun);
+        col = mix(sea, haze, 1.0 - exp(-t * 0.008));
+    }
+
+    // filmic tone mapping and gamma
+    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+    gl_FragColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}
+</script>
+<script>
+// ---- ERRORS: if anything breaks, say what it was on screen ----
+function fail(msg){
+  const box=document.getElementById('err');
+  box.hidden=false;box.textContent='Water stopped working:\n\n'+msg;
+  console.error(msg);
+}
+try{
+const c=document.getElementById('c'),gl=c.getContext('webgl');
+if(!gl)throw new Error('This device or browser does not support WebGL.');
+c.addEventListener('webglcontextlost',()=>fail('The graphics card reset. Reload the page.'));
+const pr=gl.createProgram();
+[[gl.VERTEX_SHADER,'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'],[gl.FRAGMENT_SHADER,document.getElementById('f').textContent]].forEach(([t,src])=>{
+  const sh=gl.createShader(t);gl.shaderSource(sh,src);gl.compileShader(sh);
+  if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw new Error('Shader error: '+gl.getShaderInfoLog(sh));
+  gl.attachShader(pr,sh);
+});
+gl.linkProgram(pr);
+if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error('Shader link error: '+gl.getProgramInfoLog(pr));
+gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const a=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(a);gl.vertexAttribPointer(a,2,gl.FLOAT,false,0,0);
+const uT=gl.getUniformLocation(pr,'uTime'),uR=gl.getUniformLocation(pr,'uRes');
+let scale=Math.min(devicePixelRatio||1,1),last=0,avg=16; // resolution adjusts itself to stay smooth
+const uL=gl.getUniformLocation(pr,'uLook');
+let yaw=0,pitch=0.17,drag=null;
+// ---- TOUCH RIPPLES ----
+// A grid of water heights. Each step, every cell is pulled by its 4 neighbours,
+// which makes ripples spread, cross each other and fade out.
+const N=160,CELL=16/N;
+let cur=new Float32Array(N*N),prev=new Float32Array(N*N),acc=0,next=0,start=null;
+const pixels=new Uint8Array(N*N);
+gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+[gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T].forEach(k=>gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE));
+[gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER].forEach(k=>gl.texParameteri(gl.TEXTURE_2D,k,gl.LINEAR));
+
+// For games: water.splash(x, z, strength) pushes the water down at that spot
+window.water={splash(x,z,strength=0.22,radius=0.35){
+  const ci=(x+8)/CELL,cj=(z+1)/CELL,R=radius/CELL;
+  for(let j=Math.max(1,Math.floor(cj-R));j<Math.min(N-1,cj+R);j++)
+    for(let i=Math.max(1,Math.floor(ci-R));i<Math.min(N-1,ci+R);i++){
+      const d=Math.hypot(i-ci,j-cj)/R;
+      if(d<1)cur[j*N+i]-=strength*(0.5+0.5*Math.cos(d*Math.PI));
+    }
+}};
+function simulate(dt){
+  for(acc+=dt;acc>=0.025;acc-=0.025){
+    for(let j=1;j<N-1;j++)for(let i=1;i<N-1;i++){
+      const k=j*N+i,edge=Math.min(i,j,N-1-i,N-1-j);
+      const v=(cur[k-1]+cur[k+1]+cur[k-N]+cur[k+N])*0.5-prev[k];
+      prev[k]=v*(edge<12?0.9:0.988); // fade out, faster near the edges
+    }
+    [cur,prev]=[prev,cur];
+  }
+  for(let k=0;k<N*N;k++)pixels[k]=Math.max(0,Math.min(255,128+cur[k]*318.75));
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.LUMINANCE,N,N,0,gl.LUMINANCE,gl.UNSIGNED_BYTE,pixels);
+}
+
+// ---- FLOATING: same waves as the shader, so objects can float on them
+water.heightAt=(px,pz,time=performance.now()/1000)=>{
+  let a=1,f=0.45,sp=1.1,sum=0,total=0;
+  for(let i=0;i<8;i++){
+    const ang=1.2+Math.sin(i*12.9)*1.9,dx=Math.cos(ang),dz=Math.sin(ang);
+    const x=(dx*px+dz*pz)*f+time*sp,w=Math.exp(Math.sin(x)-1),push=w*Math.cos(x)*a*0.3;
+    px-=dx*push;pz-=dz*push;sum+=w*a;total+=a;a*=0.83;f*=1.18;sp*=1.08;
+  }
+  return (sum/total-1)*1.1;
+};
+function ray(px,py){
+  const x=(2*px-innerWidth)/innerHeight,y=1-2*py/innerHeight,z=1.7,n=Math.hypot(x,y,z);
+  const cp=Math.cos(pitch),sp=Math.sin(pitch),fz=(z*cp+y*sp)/n,fx=x/n;
+  return [fx*Math.cos(yaw)+fz*Math.sin(yaw),(y*cp-z*sp)/n,fz*Math.cos(yaw)-fx*Math.sin(yaw)];
+}
+function onWater(px,py){
+  const [x,y,z]=ray(px,py);
+  if(y>-0.02)return null;
+  const d=2.25/-y;
+  return [x*d,z*d];
+}
+// ---- INPUT: tap water = splash, drag = look around ----
+// runs every frame: ripples first, then draw
+function update(dt){
+  simulate(dt);
+}
+c.onpointerdown=e=>{start=[e.clientX,e.clientY];drag=[e.clientX,e.clientY];c.setPointerCapture(e.pointerId)};
+c.onpointerup=e=>{ // a tap (finger barely moved) splashes the water
+  if(start&&Math.hypot(e.clientX-start[0],e.clientY-start[1])<8){
+    const p=onWater(e.clientX,e.clientY);
+    if(p&&Math.hypot(p[0],p[1])<14)water.splash(p[0],p[1]);
+  }
+  drag=start=null;
+};
+c.onpointercancel=()=>drag=start=null;
+c.onpointermove=e=>{
+  if(!drag)return;
+
+  const k=1.2/innerHeight;
+  yaw+=(e.clientX-drag[0])*k;
+  pitch=Math.max(-0.6,Math.min(1.2,pitch-(e.clientY-drag[1])*k));
+  drag=[e.clientX,e.clientY];
+};
+requestAnimationFrame(function frame(t){
+  try{
+  update(last?Math.min(t-last,50)/1000:0.016);
+  if(last)avg=avg*0.95+Math.min(t-last,100)*0.05;
+  last=t;
+  if(avg>24&&scale>0.55){scale-=0.05;avg=20}
+  const w=Math.round(innerWidth*scale),h=Math.round(innerHeight*scale);
+  gl.uniform2f(uL,yaw,pitch);
+  if(c.width!==w||c.height!==h){c.width=w;c.height=h;gl.viewport(0,0,w,h)}
+  gl.uniform1f(uT,t/1000);gl.uniform2f(uR,w,h);gl.drawArrays(gl.TRIANGLES,0,3);
+  requestAnimationFrame(frame);
+  }catch(e){fail(e.stack||e.message)}
+});
+}catch(e){fail(e.stack||e.message)}
+</script>
+</body></html>
